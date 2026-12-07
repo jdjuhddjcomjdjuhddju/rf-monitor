@@ -1,1 +1,97 @@
+#!/bin/bash
+# =====================================================================
+# GitHub Pages 自动推送脚本
+# 作用：每次运行时，先重新生成 rf-dashboard.html，再把它推到 GitHub
+#       Pages 仓库。推完别人就能用公网链接随时打开，不再依赖你转发文件。
+# 用法：bash github-pages自动推送.sh
+# 配合 cron 或简幻欢重启钩子，可实现定时刷新。
+# =====================================================================
 
+# ------------------------------ 配置区（只改这里）------------------------------
+# 1) 你的 GitHub 仓库地址（用 token 拼好，别人看不到也推不动）
+#    格式：https://<你的TOKEN>@github.com/<用户名>/<仓库名>.git
+REPO_URL="https://ghp_你的TOKEN@github.com/你的用户名/你的仓库名.git"
+
+# 2) Pages 发布分支：新建仓库一般用 main；老仓库若用 gh-pages 就改成 gh-pages
+BRANCH="main"
+
+# 3) 本地仓库落地目录（脚本第一次运行会自动 clone 到这里）
+REPO_DIR="/home/container/gh-pages-repo"
+
+# 4) 页面在仓库里的文件名。Pages 根目录识别的首页必须是 index.html
+PAGE_FILE="index.html"
+
+# 5) 你现有的报告文件，和要刷新它的那个报告脚本（沿用你已有的路径）
+DASHBOARD_SRC="/home/container/rf-dashboard.html"
+REPORT_SCRIPT="/home/container/rf-report.sh"
+
+# 6) 提交记录里显示的身份（随便填，仅用于 commit 署名）
+GIT_NAME="rf-monitor-bot"
+GIT_MAIL="rf-bot@example.com"
+# ------------------------------------------------------------------------------
+
+LOG_TAG="[gh-push]"
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $LOG_TAG $*"; }
+
+# 步骤 1：先跑你原有的报告脚本，把 rf-dashboard.html 刷新成最新数据
+log "正在重新生成监测页面..."
+if [ -f "$REPORT_SCRIPT" ]; then
+    bash "$REPORT_SCRIPT" >/dev/null 2>&1
+    log "监测页面已刷新。"
+else
+    log "警告：找不到报告脚本 $REPORT_SCRIPT，将直接推送现有页面。"
+fi
+
+if [ ! -f "$DASHBOARD_SRC" ]; then
+    log "错误：找不到 $DASHBOARD_SRC，退出。"
+    exit 1
+fi
+
+# 步骤 2：确保本地仓库存在。没有就 clone；有就同步远端最新
+if [ ! -d "$REPO_DIR/.git" ]; then
+    log "首次运行，正在 clone 仓库..."
+    git clone --branch "$BRANCH" --depth 1 "$REPO_URL" "$REPO_DIR"
+    if [ $? -ne 0 ]; then
+        log "错误：clone 失败。请检查 REPO_URL 里的 token 和仓库名是否正确、网络是否可用。"
+        exit 1
+    fi
+else
+    log "同步远端最新提交..."
+    git -C "$REPO_DIR" fetch origin "$BRANCH" >/dev/null 2>&1
+    git -C "$REPO_DIR" checkout "$BRANCH" >/dev/null 2>&1
+    git -C "$REPO_DIR" reset --hard "origin/$BRANCH" >/dev/null 2>&1
+fi
+
+# 步骤 3：把最新页面拷进仓库，文件名固定为 index.html
+cp -f "$DASHBOARD_SRC" "$REPO_DIR/$PAGE_FILE"
+log "已更新 $PAGE_FILE。"
+
+# 步骤 4：设置 git 身份并提交
+git -C "$REPO_DIR" config user.name "$GIT_NAME"
+git -C "$REPO_DIR" config user.email "$GIT_MAIL"
+git -C "$REPO_DIR" add "$PAGE_FILE"
+
+# 没有变化就不提交，避免产生一堆空 commit
+if git -C "$REPO_DIR" diff --cached --quiet; then
+    log "页面内容无变化，跳过提交。"
+    exit 0
+fi
+
+git -C "$REPO_DIR" commit -m "update dashboard $(date '+%Y-%m-%d %H:%M:%S')" >/dev/null 2>&1
+
+# 步骤 5：推送。失败时重试两次
+PUSH_OK=0
+for i in 1 2 3; do
+    git -C "$REPO_DIR" push origin "$BRANCH" >/dev/null 2>&1
+    if [ $? -eq 0 ]; then PUSH_OK=1; break; fi
+    log "第 $i 次推送失败，重试..."
+    sleep 3
+    git -C "$REPO_DIR" pull --rebase origin "$BRANCH" >/dev/null 2>&1
+done
+
+if [ "$PUSH_OK" -eq 1 ]; then
+    log "推送成功，公网页面稍后会自动刷新。"
+else
+    log "错误：推送多次失败。请检查 token 是否有写权限、仓库是否开了 Pages。"
+    exit 1
+fi
